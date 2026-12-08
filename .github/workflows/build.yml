@@ -1,0 +1,113 @@
+name: Build FFmpeg for macOS
+
+on:
+  workflow_dispatch:
+
+env:
+  FFMPEG_TAG: n8.1.2
+  X265_VERSION: "4.1"
+  AOM_TAG: v3.12.1
+  VPX_TAG: v1.15.0
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+  PREFIX: ${{ github.workspace }}/prefix
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Install tools
+        run: brew install pkgconf nasm
+
+      - name: Build x264
+        run: |
+          mkdir -p src && cd src
+          git clone --depth 1 https://code.videolan.org/videolan/x264.git
+          cd x264
+          ./configure --prefix="$PREFIX" --enable-static --disable-cli --enable-pic
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+
+      - name: Build x265
+        run: |
+          mkdir -p src && cd src
+          curl -L "https://bitbucket.org/multicoreware/x265_git/downloads/x265_${X265_VERSION}.tar.gz" | tar xz
+          cmake -S x265_${X265_VERSION}/source -B x265-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DENABLE_SHARED=OFF -DENABLE_CLI=OFF
+          cmake --build x265-build -j"$(sysctl -n hw.ncpu)"
+          cmake --install x265-build
+
+      - name: Build libaom
+        run: |
+          mkdir -p src && cd src
+          git clone --depth 1 --branch "$AOM_TAG" https://aomedia.googlesource.com/aom
+          cmake -S aom -B aom-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DENABLE_DOCS=OFF -DENABLE_EXAMPLES=OFF \
+            -DENABLE_TESTS=OFF -DENABLE_TOOLS=OFF
+          cmake --build aom-build -j"$(sysctl -n hw.ncpu)"
+          cmake --install aom-build
+
+      - name: Build libvpx
+        run: |
+          mkdir -p src && cd src
+          git clone --depth 1 --branch "$VPX_TAG" https://chromium.googlesource.com/webm/libvpx
+          cd libvpx
+          ./configure --prefix="$PREFIX" \
+            --enable-static --disable-shared --enable-pic \
+            --enable-vp9-highbitdepth \
+            --disable-examples --disable-tools --disable-docs --disable-unit-tests \
+            --extra-cflags="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+
+      - name: Build FFmpeg
+        run: |
+          mkdir -p src && cd src
+          git clone --depth 1 --branch "$FFMPEG_TAG" https://git.ffmpeg.org/ffmpeg.git
+          cd ffmpeg
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          ./configure \
+            --prefix="$PREFIX" \
+            --pkg-config-flags="--static" \
+            --extra-cflags="-I$PREFIX/include -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
+            --extra-ldflags="-L$PREFIX/lib -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
+            --enable-static --disable-shared --enable-pic \
+            --disable-programs --disable-doc --disable-debug \
+            --disable-autodetect \
+            --enable-gpl \
+            --enable-libx264 --enable-libx265 --enable-libaom --enable-libvpx \
+            --enable-zlib --enable-bzlib --enable-iconv \
+            --enable-videotoolbox
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+
+      - name: Check result
+        run: |
+          ls -la "$PREFIX/lib"/*.a
+          lipo -info "$PREFIX/lib/libavcodec.a"
+
+      - name: Upload libs
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-macos-${{ matrix.arch }}
+          path: |
+            prefix/lib/*.a
+            prefix/include
