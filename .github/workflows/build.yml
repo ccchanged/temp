@@ -57,6 +57,27 @@ jobs:
         run: |
           mkdir -p src && cd src
           curl -L "https://bitbucket.org/multicoreware/x265_git/downloads/x265_${X265_VERSION}.tar.gz" | tar xz
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          source = Path("x265_4.1/source")
+          pattern = re.compile(
+              r"(cmake_policy\s*\(\s*SET\s+(?:CMP0025|CMP0054)\s+)OLD(\s*\))",
+              re.IGNORECASE,
+          )
+
+          replacements = 0
+          for cmake_file in source.rglob("CMakeLists.txt"):
+              text = cmake_file.read_text()
+              updated, count = pattern.subn(r"\1NEW\2", text)
+              if count:
+                  cmake_file.write_text(updated)
+                  replacements += count
+
+          if not replacements:
+              raise SystemExit("No deprecated x265 CMake policy settings found to patch")
+          PY
           cmake -S x265_${X265_VERSION}/source -B x265-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$PREFIX" \
