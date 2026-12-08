@@ -10,6 +10,8 @@ env:
   VPX_TAG: v1.15.0
   MACOSX_DEPLOYMENT_TARGET: "11.0"
   PREFIX: ${{ github.workspace }}/prefix
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 500M
 
 jobs:
   build:
@@ -24,18 +26,34 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Install tools
-        run: brew install pkgconf nasm
+        run: brew install pkgconf nasm ccache
+
+      # Bump "v1" if you ever change the dependency build flags
+      - name: Compute cache keys
+        id: keys
+        run: |
+          echo "deps=deps-${{ matrix.arch }}-v1-x264stable-x265${X265_VERSION}-aom${AOM_TAG}-vpx${VPX_TAG}-mac${MACOSX_DEPLOYMENT_TARGET}" >> "$GITHUB_OUTPUT"
+          echo "ccache=ccache-${{ matrix.arch }}-${FFMPEG_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore dependency cache
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: prefix
+          key: ${{ steps.keys.outputs.deps }}
 
       - name: Build x264
+        if: steps.deps.outputs.cache-hit != 'true'
         run: |
           mkdir -p src && cd src
-          git clone --depth 1 https://code.videolan.org/videolan/x264.git
+          git clone --depth 1 --branch stable https://code.videolan.org/videolan/x264.git
           cd x264
           ./configure --prefix="$PREFIX" --enable-static --disable-cli --enable-pic
           make -j"$(sysctl -n hw.ncpu)"
           make install
 
       - name: Build x265
+        if: steps.deps.outputs.cache-hit != 'true'
         run: |
           mkdir -p src && cd src
           curl -L "https://bitbucket.org/multicoreware/x265_git/downloads/x265_${X265_VERSION}.tar.gz" | tar xz
@@ -49,6 +67,7 @@ jobs:
           cmake --install x265-build
 
       - name: Build libaom
+        if: steps.deps.outputs.cache-hit != 'true'
         run: |
           mkdir -p src && cd src
           git clone --depth 1 --branch "$AOM_TAG" https://aomedia.googlesource.com/aom
@@ -66,6 +85,7 @@ jobs:
           cmake --install aom-build
 
       - name: Build libvpx
+        if: steps.deps.outputs.cache-hit != 'true'
         run: |
           mkdir -p src && cd src
           git clone --depth 1 --branch "$VPX_TAG" https://chromium.googlesource.com/webm/libvpx
@@ -78,6 +98,22 @@ jobs:
           make -j"$(sysctl -n hw.ncpu)"
           make install
 
+      # Saved right after the deps are built, so an FFmpeg failure doesn't lose them
+      - name: Save dependency cache
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: prefix
+          key: ${{ steps.keys.outputs.deps }}
+
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ${{ steps.keys.outputs.ccache }}-${{ github.run_id }}
+          restore-keys: ${{ steps.keys.outputs.ccache }}-
+
       - name: Build FFmpeg
         run: |
           mkdir -p src && cd src
@@ -85,6 +121,7 @@ jobs:
           cd ffmpeg
           export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
           ./configure \
+            --cc="ccache clang" \
             --prefix="$PREFIX" \
             --pkg-config-flags="--static" \
             --extra-cflags="-I$PREFIX/include -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
@@ -98,6 +135,15 @@ jobs:
             --enable-videotoolbox
           make -j"$(sysctl -n hw.ncpu)"
           make install
+          ccache -s
+
+      # Saved even if the build failed, so the next run reuses finished objects
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.keys.outputs.ccache }}-${{ github.run_id }}
 
       - name: Check result
         run: |
@@ -111,3 +157,4 @@ jobs:
           path: |
             prefix/lib/*.a
             prefix/include
+
